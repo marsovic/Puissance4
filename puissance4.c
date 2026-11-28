@@ -22,7 +22,13 @@
  * de parties est astronomique) ; le programme tourne et écrit sans fin.
  *
  * Compilation : cc -O2 -o puissance4 puissance4.c        (C99 ou plus récent)
+ *
+ * Les messages affichés sont volontairement sans accents, pour rester
+ * lisibles quelle que soit la console.
  */
+#define _FILE_OFFSET_BITS 64    /* test.cod > 2 Go sur un système 32 bits */
+
+#include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -226,7 +232,7 @@ static inline uint64_t identifiant(uint64_t joueur, uint64_t pions)
 static uint64_t ajouter(uint64_t a, uint64_t b)
 {
     if (a + b < a) {
-        fprintf(stderr, "dépassement : plus de 2^64 parties gagnées\n");
+        fprintf(stderr, "plus de 2^64 parties : total hors limites\n");
         exit(EXIT_FAILURE);
     }
     return a + b;
@@ -275,6 +281,15 @@ static uint64_t compter(uint64_t joueur, uint64_t pions, int coup)
 
 static int calculer(void)
 {
+#ifdef EBADF
+    /*
+     * Si la sortie standard est fermée (">&-"), fopen() récupèrerait son
+     * descripteur et l'affichage binaire irait s'écrire dans le fichier.
+     */
+    errno = 0;
+    if (affichage && ftell(stdout) == -1L && errno == EBADF)
+        erreur_fatale("sortie standard");
+#endif
     fichier = fopen(FICHIER, "wb");
     if (fichier == NULL)
         erreur_fatale(FICHIER);
@@ -286,10 +301,7 @@ static int calculer(void)
     vider();
     if (fclose(fichier) != 0)
         erreur_fatale(FICHIER);
-    if (fflush(stdout) != 0)
-        erreur_fatale("sortie standard");
-    fprintf(stderr, "%" PRIu64 " parties écrites dans %s\n",
-            nb_parties, FICHIER);
+    fprintf(stderr, "%" PRIu64 " parties dans %s\n", nb_parties, FICHIER);
     return EXIT_SUCCESS;
 }
 
@@ -346,7 +358,7 @@ static int decoder(void)
             invalides++;
             printf("? ");
             for (int i = 0; i < TAILLE_ENREG; i++)
-                printf("%02x", e[i]);
+                printf("%02x", (unsigned)e[i]);
             printf("\n");
         }
     }
@@ -357,8 +369,8 @@ static int decoder(void)
     }
     fclose(f);
     if (lus != 0)
-        fprintf(stderr, "%s : %zu octets en trop à la fin (partie tronquée)\n",
-                FICHIER, lus);
+        fprintf(stderr, "%s : %zu octets en trop en fin de fichier "
+                "(dernier enregistrement incomplet)\n", FICHIER, lus);
     if (invalides != 0)
         fprintf(stderr, "%s : %" PRIu64 " enregistrement(s) invalide(s)\n",
                 FICHIER, invalides);
@@ -369,62 +381,83 @@ static void usage(FILE *sortie, const char *programme)
 {
     fprintf(sortie,
             "usage : %s -c|-s|-d|-h [-n N] [-q]\n"
-            "  -c    calcule les parties gagnées : les écrit dans %s et les\n"
-            "        affiche en binaire\n"
-            "  -s    compte les parties gagnées sans rien écrire\n"
-            "  -d    relit %s et affiche chaque partie (gagnant, coups)\n"
-            "  -n N  se limite aux parties d'au plus N coups (1 à %d)\n"
+            "  -c    calcule les parties gagnantes : les enregistre dans %s\n"
+            "        et les affiche en binaire\n"
+            "  -s    compte les parties gagnantes sans rien enregistrer\n"
+            "  -d    relit %s et affiche chaque partie (gagnant puis coups)\n"
+            "  -n N  se limite aux parties d'au plus N coups (entre 1 et %d)\n"
             "  -q    avec -c : n'affiche pas les parties en binaire\n"
             "  -h    affiche cette aide\n"
-            "Sans -n, l'exploration complète ne se termine pas en pratique.\n",
+            "Sans -n, l'exploration ne se termine pas en pratique.\n",
             programme, FICHIER, FICHIER, CASES);
 }
 
+typedef enum { AUCUN, AIDE, CALCUL, SIMULATION, LECTURE } Mode;
+
 int main(int argc, char *argv[])
 {
-    enum { AUCUN, CALCUL, SIMULATION, LECTURE } mode = AUCUN;
+    Mode mode = AUCUN;
+    const char *programme = (argc > 0 && argv[0][0] != '\0') ? argv[0]
+                                                              : "puissance4";
+    int statut = EXIT_SUCCESS;
 
-    for (int i = 1; i < argc; i++) {
+    for (int i = 1; i < argc && mode != AIDE; i++) {
         const char *a = argv[i];
 
         if (strcmp(a, "-h") == 0) {
-            usage(stdout, argv[0]);
-            return EXIT_SUCCESS;
-        } else if (strcmp(a, "-c") == 0) {
-            mode = CALCUL;
-        } else if (strcmp(a, "-s") == 0) {
-            mode = SIMULATION;
-        } else if (strcmp(a, "-d") == 0) {
-            mode = LECTURE;
+            mode = AIDE;
+        } else if (strcmp(a, "-c") == 0 || strcmp(a, "-s") == 0 ||
+                   strcmp(a, "-d") == 0) {
+            const Mode demande = a[1] == 'c' ? CALCUL
+                               : a[1] == 's' ? SIMULATION : LECTURE;
+
+            if (mode != AUCUN && mode != demande) {
+                fprintf(stderr, "%s : -c, -s et -d s'excluent\n", programme);
+                return EXIT_FAILURE;
+            }
+            mode = demande;
         } else if (strcmp(a, "-q") == 0) {
             affichage = false;
-        } else if (strcmp(a, "-n") == 0 && i + 1 < argc) {
-            char *fin;
-            const long n = strtol(argv[++i], &fin, 10);
+        } else if (strcmp(a, "-n") == 0) {
+            char *fin = NULL;
+            const long n = (++i < argc) ? strtol(argv[i], &fin, 10) : 0;
 
-            if (*argv[i] == '\0' || *fin != '\0' || n < 1 || n > CASES) {
-                fprintf(stderr, "%s : -n attend un entier de 1 à %d\n",
-                        argv[0], CASES);
+            if (fin == NULL || fin == argv[i] || *fin != '\0' ||
+                n < 1 || n > CASES) {
+                fprintf(stderr, "%s : -n attend un entier entre 1 et %d\n",
+                        programme, CASES);
                 return EXIT_FAILURE;
             }
             max_coups = (int)n;
         } else {
-            fprintf(stderr, "%s : option invalide : %s\n", argv[0], a);
-            usage(stderr, argv[0]);
+            fprintf(stderr, "%s : option invalide : %s\n", programme, a);
+            usage(stderr, programme);
             return EXIT_FAILURE;
         }
     }
 
     initialiser_tables();
     switch (mode) {
+    case AIDE:
+        usage(stdout, programme);
+        break;
     case CALCUL:
-        return calculer();
+        statut = calculer();
+        break;
     case SIMULATION:
-        return simuler();
+        statut = simuler();
+        break;
     case LECTURE:
-        return decoder();
+        statut = decoder();
+        break;
     default:
-        usage(stderr, argv[0]);
+        usage(stderr, programme);
         return EXIT_FAILURE;
     }
+    /* une écriture perdue sur la sortie standard est aussi un échec */
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        perror("sortie standard");
+        statut = EXIT_FAILURE;
+    }
+    return statut;
 }
