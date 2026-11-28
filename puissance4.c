@@ -1,159 +1,430 @@
+/*
+ * puissance4.c - énumération exhaustive des parties gagnées de Puissance 4.
+ *
+ * Parcourt en profondeur toutes les parties possibles (grille de 7 colonnes
+ * sur 6 lignes, le joueur A commence, colonnes essayées de 1 à 7) et retient
+ * celles qui se terminent par un alignement de 4 pions.
+ *
+ *   -c     calcule : écrit chaque partie gagnée dans test.cod et affiche
+ *          l'enregistrement en binaire sur la sortie standard
+ *   -s     simule  : compte les parties gagnées, sans rien écrire
+ *   -d     décode  : relit test.cod et affiche chaque partie en clair
+ *   -n N   n'explore que les parties d'au plus N coups (1 à 42, défaut 42)
+ *   -q     avec -c : pas d'affichage binaire (seul le fichier est écrit)
+ *   -h     aide
+ *
+ * Format de test.cod : une suite d'enregistrements de 16 octets (128 bits,
+ * poids fort en tête) :
+ *      2 bits      gagnant : 01 = A, 10 = B
+ *     42 x 3 bits  colonne (1 à 7) de chaque coup, dans l'ordre ; 0 = fin
+ *
+ * ATTENTION : sans -n, l'exploration complète est hors de portée (le nombre
+ * de parties est astronomique) ; le programme tourne et écrit sans fin.
+ *
+ * Compilation : cc -O2 -o puissance4 puissance4.c        (C99 ou plus récent)
+ */
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <float.h>
- 
-const char PAT0=32;
-const char PAT1=65;
-const char PAT2=66;
-const char X=7;
-const char Y=6;
- 
-const char HELP=0x01;
-const char COMPUTE=0x02;
-const char READ=0x03;
-const char SIMU=0x04;
- 
-char runmode=0x01;
- 
-char tab[7][6];
-char itab[7];
-char htab[42];
-char h=0;
-long double n=0;
- 
-FILE* fichier = NULL;
- 
-char check(char p) {
-  for (char x=0;x<=X-4;x++) {
-      for (char y=0;y<=Y-1;y++) {
-          if ( (tab[x][y]==p) && (tab[x+1][y]==p) && (tab[x+2][y]==p) && (tab[x+3][y]==p) ) { /*printf("[-]");*/ return 1;} 
-      }
-      for (char y=3;y<=Y-1;y++) {
-          if ( (tab[x][y]==p) && (tab[x+1][y-1]==p) && (tab[x+2][y-2]==p) && (tab[x+3][y-3]==p) ) { /*printf("[\\]");*/ return 1;} 
-      }
-  }
-  for (char y=0;y<=Y-4;y++) {
-      for (char x=0;x<=X-1;x++) {
-          if ( (tab[x][y]==p) && (tab[x][y+1]==p) && (tab[x][y+2]==p) && (tab[x][y+3]==p) ){ /*printf("[|]");*/ return 1;} 
-      }
-      for (char x=0;x<=X-4;x++) {
-          if ( (tab[x][y]==p) && (tab[x+1][y+1]==p) && (tab[x+2][y+2]==p) && (tab[x+3][y+3]==p) ) { /*printf("[/]");*/ return 1;} 
-      }
-  }
-  return 0;
+
+enum {
+    COLONNES = 7,
+    LIGNES = 6,
+    CASES = COLONNES * LIGNES,          /* 42 : nombre maximal de coups */
+    PAS = LIGNES + 1,                   /* bits réservés par colonne */
+    TAILLE_ENREG = 16,                  /* octets par partie dans le fichier */
+    TAILLE_LIGNE = TAILLE_ENREG * 9 + 1,/* affichage binaire d'une partie */
+    NB_TAMPON = 4096                    /* parties accumulées avant écriture */
+};
+
+#define FICHIER "test.cod"
+
+/*
+ * La grille est représentée par des masques de 64 bits : la case (colonne c,
+ * ligne l) est le bit c * PAS + l, la ligne 0 étant celle du bas. Chaque
+ * colonne occupe donc 7 bits alors qu'elle n'a que 6 cases : le 7e bit, qui
+ * reste toujours à 0, sert de garde et empêche un alignement de "déborder"
+ * d'une colonne sur la suivante lors des décalages.
+ */
+#define BIT(c, l)   (UINT64_C(1) << ((c) * PAS + (l)))
+#define COLONNE(c)  (((UINT64_C(1) << LIGNES) - 1) << ((c) * PAS))
+#define BAS         (BIT(0, 0) | BIT(1, 0) | BIT(2, 0) | BIT(3, 0) | \
+                     BIT(4, 0) | BIT(5, 0) | BIT(6, 0))
+#define GRILLE      (BAS * ((UINT64_C(1) << LIGNES) - 1))
+
+static int max_coups = CASES;           /* option -n */
+static bool affichage = true;           /* option -q */
+
+/*
+ * Contribution du coup numéro i (0 à 41) joué en colonne c aux deux moitiés
+ * de l'enregistrement de 128 bits. Les tables évitent de recalculer les
+ * décalages (et le coup à cheval sur les deux moitiés) à chaque noeud.
+ */
+static uint64_t cle_haut[CASES][COLONNES];
+static uint64_t cle_bas[CASES][COLONNES];
+#define GAGNANT(i)  (UINT64_C(1) << (62 + ((i) & 1)))   /* 01 = A, 10 = B */
+
+static char binaire[256][9];            /* "01000001 " pour chaque octet */
+
+static FILE *fichier;
+static unsigned char tampon[NB_TAMPON * TAILLE_ENREG];
+static char lignes[NB_TAMPON * TAILLE_LIGNE];
+static size_t en_attente;               /* parties présentes dans les tampons */
+static uint64_t nb_parties;
+
+static void initialiser_tables(void)
+{
+    for (int i = 0; i < CASES; i++) {
+        const int decalage = 3 * (CASES - 1 - i);       /* dans les 128 bits */
+        for (int c = 0; c < COLONNES; c++) {
+            const uint64_t v = (uint64_t)c + 1;
+            if (decalage >= 64) {
+                cle_haut[i][c] = v << (decalage - 64);
+            } else {
+                cle_bas[i][c] = v << decalage;
+                if (decalage > 61)                      /* coup à cheval */
+                    cle_haut[i][c] = v >> (64 - decalage);
+            }
+        }
+    }
+    for (int o = 0; o < 256; o++) {
+        for (int b = 0; b < 8; b++)
+            binaire[o][b] = (char)('0' + ((o >> (7 - b)) & 1));
+        binaire[o][8] = ' ';
+    }
 }
- 
-void affichebin(int n)
-{ char jex=0;
-  for (int i=0 ; i<8 ; i++)
-  { jex=n>>(7-i);      
-    printf("%d",jex&1);      
-  }
+
+/*
+ * Cases où le joueur dont les pions sont `p` complèterait un alignement de 4
+ * (les trois autres cases de la ligne lui appartiennent déjà). Le résultat
+ * peut contenir des bits hors grille ou déjà occupés : l'appelant le masque
+ * avec les cases jouables.
+ */
+static inline uint64_t cases_gagnantes(uint64_t p)
+{
+    /* vertical : trois pions empilés, la case du dessus gagne */
+    uint64_t g = (p << 1) & (p << 2) & (p << 3);
+
+    /* horizontal (PAS), diagonale descendante (PAS - 1), montante (PAS + 1) */
+    for (int d = PAS - 1; d <= PAS + 1; d++) {
+        uint64_t paire = (p << d) & (p << 2 * d);       /* XX. à gauche */
+        g |= paire & (p << 3 * d);                      /* XXX.         */
+        g |= paire & (p >> d);                          /* XX.X         */
+        paire = (p >> d) & (p >> 2 * d);                /* .XX à droite */
+        g |= paire & (p << d);                          /* X.XX         */
+        g |= paire & (p >> 3 * d);                      /* .XXX         */
+    }
+    return g;
 }
- 
-void export(char p) {
-  char octal[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}; 
-  char reg=0;
- 
-  if (p==PAT1) octal[15]|=0b01; 
-  if (p==PAT2) octal[15]|=0b10; 
- 
-  for (char i=0; i<42; i++) {  
- 
-      for (char j=0; j<16; j++) {
-          octal[j]=octal[j]<<3;
-          reg=octal[j+1]>>5;
-          if (j!=15) octal[j]|=reg&7;
-      }
- 
-      switch (htab[i]-48) {
-         case -48: reg=0b000; break;
-         case 1: reg=0b001; break;
-         case 2: reg=0b010; break;
-         case 3: reg=0b011; break;
-         case 4: reg=0b100; break;
-         case 5: reg=0b101; break;
-         case 6: reg=0b110; break;
-         case 7: reg=0b111; break;
-      }
-      octal[15]|=reg;
-  }
-  if (runmode==COMPUTE) {
-     for (char j=0; j<16; j++) { affichebin(octal[j]); printf(" "); } printf("\n");
-     // for (char j=0; j<16; j++) { printf("%c",octal[j]);} printf("\n"); 
-     fichier = fopen("test.cod", "ab");
-     if (fichier != NULL) {
-        for (char j=0; j<16; j++) { fputc(octal[j],fichier); } 
-        fclose(fichier);
-     }
-  }
-  if (runmode==SIMU) n++;
+
+static void erreur_fatale(const char *quoi)
+{
+    perror(quoi);
+    exit(EXIT_FAILURE);
 }
- 
-void import() {
-  char octal[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}; 
-  char reg=0;
-  char p=0;
- 
-  for (char j=0; j<16; j++) { octal[j]=fgetc(fichier); if (feof(fichier)) return;} 
- 
-  if (octal[0]&0b01000000) printf("%c",PAT1); 
-  if (octal[0]&0b10000000) printf("%c",PAT2); 
- 
-  for (char j=0; j<16; j++) { affichebin(octal[j]); printf(" "); } printf("\n");
-  for (char j=0; j<16; j++) { printf("%c",octal[j]);} printf("\n"); 
+
+/* Ecrit les parties en attente : fichier d'abord, affichage ensuite. */
+static void vider(void)
+{
+    if (fwrite(tampon, TAILLE_ENREG, en_attente, fichier) != en_attente)
+        erreur_fatale(FICHIER);
+    if (affichage &&
+        fwrite(lignes, TAILLE_LIGNE, en_attente, stdout) != en_attente)
+        erreur_fatale("sortie standard");
+    en_attente = 0;
 }
- 
-char choix(char r, char p) {
-  char ret=0;
-  if (itab[r]==Y) return 0; 
-  
-  tab[r][itab[r]]=p;
-  itab[r]++;
-  htab[h]=r+49;
-  h++;
- 
-  if (ret=check(p)) { /* for (char y=0;y<=Y-1;y++) { printf("["); for (char x=0;x<=X-1;x++) printf("%c",tab[x][y]); printf("]"); } */ 
-                      //printf(" %s\n",htab);
-                      export(p);
-                    }
-           else { if (p==PAT1) p=PAT2; else p=PAT1; 
-                  for (char i=0;i<=X-1;i++) if (!ret) choix(i,p);
-                }
-  h--;
-  htab[h]=0;
-  itab[r]--;
-  tab[r][itab[r]]=PAT0;
+
+/* Ajoute une partie gagnée (les 128 bits de son enregistrement). */
+static void emettre(uint64_t haut, uint64_t bas)
+{
+    unsigned char *e = tampon + en_attente * TAILLE_ENREG;
+
+    for (int i = 0; i < 8; i++) {
+        e[i] = (unsigned char)(haut >> (56 - 8 * i));
+        e[8 + i] = (unsigned char)(bas >> (56 - 8 * i));
+    }
+    if (affichage) {
+        char *l = lignes + en_attente * TAILLE_LIGNE;
+
+        for (int i = 0; i < TAILLE_ENREG; i++)
+            memcpy(l + 9 * i, binaire[e[i]], 9);
+        l[TAILLE_LIGNE - 1] = '\n';
+    }
+    nb_parties++;
+    if (++en_attente == NB_TAMPON)
+        vider();
 }
- 
-void main(int argc, char *argv[]) {
-  char chaine[255] = "";
- 
-  for (int i=0 ; i<argc ; i++) {
-      if (strcmp(argv[i],"-h")==0) { printf("%s [-c|-d|-h]\n",argv[0]);exit(0);}
-      if (strcmp(argv[i],"-c")==0) runmode=COMPUTE;
-      if (strcmp(argv[i],"-s")==0) runmode=SIMU;
-      if (strcmp(argv[i],"-d")==0) runmode=READ;
-  }
- 
-  if ( (runmode==COMPUTE)||(runmode==SIMU) ) {
-     for (char x=0;x<=X-1;x++) { for (char y=0;y<=Y-1;y++) { tab[x][y]=PAT0; htab[y*X+x]=0; } itab[x]=0; }
-     int status = remove("test.cod");
-     for (char x=0;x<=X-1;x++) if (itab[x]<Y) choix(x,PAT1);  
-  }
-  if (runmode==SIMU) printf("%Lf\n",n);
-  if (runmode==READ) {
-     fichier = fopen("test.cod", "rb");
-     if (fichier != NULL) {
-         while (!feof(fichier)) import();
-         fclose(fichier);
-     } else {
-       printf("fichier illisible\n");
-     }
-  }
-  // 111244323314432
-  //strcpy(htab,"111244323314432");
-  //printf(" %s\n",htab);  
-  //export(PAT1); 
+
+/*
+ * Mode -c. `joueur` : pions du joueur qui va jouer ; `pions` : tous les pions
+ * posés ; `coup` : numéro (0 à 41) du coup à jouer ; `haut`/`bas` : les coups
+ * déjà joués, au format de l'enregistrement. Aucun des deux joueurs n'a
+ * d'alignement en entrant ici : une partie s'arrête au premier.
+ */
+static void explorer(uint64_t joueur, uint64_t pions, int coup,
+                     uint64_t haut, uint64_t bas)
+{
+    const uint64_t jouables = (pions + BAS) & GRILLE;   /* une par colonne */
+    const uint64_t gagnantes = cases_gagnantes(joueur) & jouables;
+    /* au dernier coup autorisé, seuls les coups gagnants comptent */
+    uint64_t a_jouer = (coup + 1 < max_coups) ? jouables : gagnantes;
+
+    for (int c = 0; a_jouer != 0; c++) {
+        const uint64_t bit = a_jouer & COLONNE(c);
+
+        if (bit == 0)
+            continue;
+        a_jouer ^= bit;
+        if (bit & gagnantes)
+            emettre(haut | cle_haut[coup][c] | GAGNANT(coup),
+                    bas | cle_bas[coup][c]);
+        else
+            explorer(pions ^ joueur, pions | bit, coup + 1,
+                     haut | cle_haut[coup][c], bas | cle_bas[coup][c]);
+    }
+}
+
+/*
+ * Mode -s : on compte les parties gagnées sans les énumérer une à une.
+ *
+ * Le nombre de parties gagnées à partir d'une position ne dépend que de cette
+ * position, pas de l'ordre des coups qui y ont mené, et il est le même pour
+ * la position symétrique (colonnes inversées). On le mémorise donc dans une
+ * table de hachage : une position déjà rencontrée n'est pas redéveloppée,
+ * alors que le mode -c repasse par elle une fois par ordre de coups possible.
+ *
+ * Chaque case de la table contient deux entrées : la première garde la
+ * position la plus coûteuse à recalculer (celle qui a le plus de coups devant
+ * elle), la seconde la dernière position rencontrée.
+ */
+typedef struct {
+    uint64_t cle;       /* identifiant de la position ; 0 = entrée libre */
+    uint64_t total;     /* parties gagnées à partir de cette position */
+} Memo;
+
+enum { BITS_MEMO = 21 };                        /* 2^21 cases = 64 Mo */
+static Memo memo[(size_t)1 << BITS_MEMO][2];
+
+/*
+ * Identifiant unique d'une position : dans chaque colonne, un bit marque le
+ * dessus de la pile et les bits situés dessous sont les pions du joueur qui
+ * va jouer. De deux positions symétriques on garde le plus petit identifiant.
+ */
+static inline uint64_t identifiant(uint64_t joueur, uint64_t pions)
+{
+    const uint64_t id = (pions + BAS) | joueur;
+    uint64_t sym = 0;
+
+    for (int c = 0; c < COLONNES; c++)
+        sym |= ((id >> (c * PAS)) & 0x7F) << ((COLONNES - 1 - c) * PAS);
+    return id < sym ? id : sym;
+}
+
+static uint64_t ajouter(uint64_t a, uint64_t b)
+{
+    if (a + b < a) {
+        fprintf(stderr, "dépassement : plus de 2^64 parties gagnées\n");
+        exit(EXIT_FAILURE);
+    }
+    return a + b;
+}
+
+static uint64_t compter(uint64_t joueur, uint64_t pions, int coup)
+{
+    const uint64_t jouables = (pions + BAS) & GRILLE;
+    const uint64_t gagnantes = cases_gagnantes(joueur) & jouables;
+    const int reste = max_coups - coup;         /* coups encore autorisés */
+    uint64_t total = 0;
+    uint64_t cle = 0;
+    Memo *m = NULL;
+
+    for (uint64_t g = gagnantes; g != 0; g &= g - 1)
+        total++;                                /* victoires immédiates */
+    if (reste == 1)
+        return total;
+
+    /* trop près de la fin, recalculer coûte moins cher que consulter */
+    if (reste > 2) {
+        cle = identifiant(joueur, pions) | (uint64_t)reste << 56;
+        m = memo[(cle * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - BITS_MEMO)];
+        if (m[0].cle == cle)
+            return m[0].total;
+        if (m[1].cle == cle)
+            return m[1].total;
+    }
+
+    for (uint64_t r = jouables ^ gagnantes; r != 0; r &= r - 1)
+        total = ajouter(total, compter(pions ^ joueur, pions | (r & (0 - r)),
+                                       coup + 1));
+
+    if (m != NULL) {
+        if (reste >= (int)(m[0].cle >> 56)) {
+            m[1] = m[0];
+            m[0].cle = cle;
+            m[0].total = total;
+        } else {
+            m[1].cle = cle;
+            m[1].total = total;
+        }
+    }
+    return total;
+}
+
+static int calculer(void)
+{
+    fichier = fopen(FICHIER, "wb");
+    if (fichier == NULL)
+        erreur_fatale(FICHIER);
+    /* pas de tampon stdio : vider() écrit toujours des parties entières */
+    setvbuf(fichier, NULL, _IONBF, 0);
+
+    explorer(0, 0, 0, 0, 0);
+
+    vider();
+    if (fclose(fichier) != 0)
+        erreur_fatale(FICHIER);
+    if (fflush(stdout) != 0)
+        erreur_fatale("sortie standard");
+    fprintf(stderr, "%" PRIu64 " parties écrites dans %s\n",
+            nb_parties, FICHIER);
+    return EXIT_SUCCESS;
+}
+
+static int simuler(void)
+{
+    printf("%" PRIu64 "\n", compter(0, 0, 0));
+    return EXIT_SUCCESS;
+}
+
+/* Coup numéro i (0 à 41) d'un enregistrement : 3 bits après les 2 du gagnant. */
+static unsigned coup_enregistre(const unsigned char *e, int i)
+{
+    const int bit = 2 + 3 * i;                  /* depuis le poids fort */
+    const int octet = bit / 8;
+    unsigned v = (unsigned)e[octet] << 8;
+
+    if (octet + 1 < TAILLE_ENREG)
+        v |= e[octet + 1];
+    return (v >> (13 - bit % 8)) & 7;
+}
+
+/* Mode -d : affiche chaque partie sous la forme "A 4455667". */
+static int decoder(void)
+{
+    unsigned char e[TAILLE_ENREG];
+    uint64_t invalides = 0;
+    size_t lus;
+    FILE *f = fopen(FICHIER, "rb");
+
+    if (f == NULL) {
+        perror(FICHIER);
+        return EXIT_FAILURE;
+    }
+    while ((lus = fread(e, 1, sizeof e, f)) == sizeof e) {
+        char coups[CASES + 1];
+        int n = 0;
+        bool valide = true;
+
+        while (n < CASES && coup_enregistre(e, n) != 0) {
+            coups[n] = (char)('0' + coup_enregistre(e, n));
+            n++;
+        }
+        coups[n] = '\0';
+        for (int i = n; i < CASES; i++)         /* plus rien après la fin */
+            if (coup_enregistre(e, i) != 0)
+                valide = false;
+        /* A joue les coups impairs : il gagne en un nombre impair de coups */
+        if (n < 7 || (e[0] >> 6) != (n % 2 ? 1 : 2))
+            valide = false;
+
+        if (valide) {
+            printf("%c %s\n", n % 2 ? 'A' : 'B', coups);
+        } else {
+            invalides++;
+            printf("? ");
+            for (int i = 0; i < TAILLE_ENREG; i++)
+                printf("%02x", e[i]);
+            printf("\n");
+        }
+    }
+    if (ferror(f)) {
+        perror(FICHIER);
+        fclose(f);
+        return EXIT_FAILURE;
+    }
+    fclose(f);
+    if (lus != 0)
+        fprintf(stderr, "%s : %zu octets en trop à la fin (partie tronquée)\n",
+                FICHIER, lus);
+    if (invalides != 0)
+        fprintf(stderr, "%s : %" PRIu64 " enregistrement(s) invalide(s)\n",
+                FICHIER, invalides);
+    return (lus != 0 || invalides != 0) ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
+static void usage(FILE *sortie, const char *programme)
+{
+    fprintf(sortie,
+            "usage : %s -c|-s|-d|-h [-n N] [-q]\n"
+            "  -c    calcule les parties gagnées : les écrit dans %s et les\n"
+            "        affiche en binaire\n"
+            "  -s    compte les parties gagnées sans rien écrire\n"
+            "  -d    relit %s et affiche chaque partie (gagnant, coups)\n"
+            "  -n N  se limite aux parties d'au plus N coups (1 à %d)\n"
+            "  -q    avec -c : n'affiche pas les parties en binaire\n"
+            "  -h    affiche cette aide\n"
+            "Sans -n, l'exploration complète ne se termine pas en pratique.\n",
+            programme, FICHIER, FICHIER, CASES);
+}
+
+int main(int argc, char *argv[])
+{
+    enum { AUCUN, CALCUL, SIMULATION, LECTURE } mode = AUCUN;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+
+        if (strcmp(a, "-h") == 0) {
+            usage(stdout, argv[0]);
+            return EXIT_SUCCESS;
+        } else if (strcmp(a, "-c") == 0) {
+            mode = CALCUL;
+        } else if (strcmp(a, "-s") == 0) {
+            mode = SIMULATION;
+        } else if (strcmp(a, "-d") == 0) {
+            mode = LECTURE;
+        } else if (strcmp(a, "-q") == 0) {
+            affichage = false;
+        } else if (strcmp(a, "-n") == 0 && i + 1 < argc) {
+            char *fin;
+            const long n = strtol(argv[++i], &fin, 10);
+
+            if (*argv[i] == '\0' || *fin != '\0' || n < 1 || n > CASES) {
+                fprintf(stderr, "%s : -n attend un entier de 1 à %d\n",
+                        argv[0], CASES);
+                return EXIT_FAILURE;
+            }
+            max_coups = (int)n;
+        } else {
+            fprintf(stderr, "%s : option invalide : %s\n", argv[0], a);
+            usage(stderr, argv[0]);
+            return EXIT_FAILURE;
+        }
+    }
+
+    initialiser_tables();
+    switch (mode) {
+    case CALCUL:
+        return calculer();
+    case SIMULATION:
+        return simuler();
+    case LECTURE:
+        return decoder();
+    default:
+        usage(stderr, argv[0]);
+        return EXIT_FAILURE;
+    }
 }

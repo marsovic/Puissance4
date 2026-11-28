@@ -1,0 +1,6 @@
+# binaire compilé
+/puissance4
+*.o
+*.exe
+# fichier de parties généré par -c (peut peser des gigaoctets)
+test.cod
