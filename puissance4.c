@@ -8,10 +8,14 @@
  *   -c     calcule : écrit chaque partie gagnée dans test.cod et affiche
  *          l'enregistrement en binaire sur la sortie standard
  *   -s     simule  : compte les parties gagnées, sans rien écrire
- *   -d     décode  : relit test.cod et affiche chaque partie en clair
+ *   -d     décode  : relit test.cod, vérifie chaque partie et l'affiche en
+ *          clair, par exemple "A 4455667" (gagnant, puis colonnes jouées)
  *   -n N   n'explore que les parties d'au plus N coups (1 à 42, défaut 42)
  *   -q     avec -c : pas d'affichage binaire (seul le fichier est écrit)
  *   -h     aide
+ *
+ * Les parties nulles (grille pleine sans alignement) ne sont ni écrites ni
+ * comptées.
  *
  * Format de test.cod : une suite d'enregistrements de 16 octets (128 bits,
  * poids fort en tête) :
@@ -105,9 +109,10 @@ static void initialiser_tables(void)
 
 /*
  * Cases où le joueur dont les pions sont `p` complèterait un alignement de 4
- * (les trois autres cases de la ligne lui appartiennent déjà). Le résultat
- * peut contenir des bits hors grille ou déjà occupés : l'appelant le masque
- * avec les cases jouables.
+ * (les trois autres cases de la ligne lui appartiennent déjà). Verticalement,
+ * seule la case posée sur trois pions empilés est signalée : c'est la seule
+ * qu'on puisse jouer. Le résultat peut contenir des bits hors grille ou déjà
+ * occupés : il n'a de sens que masqué par les cases jouables.
  */
 static inline uint64_t cases_gagnantes(uint64_t p)
 {
@@ -116,10 +121,10 @@ static inline uint64_t cases_gagnantes(uint64_t p)
 
     /* horizontal (PAS), diagonale descendante (PAS - 1), montante (PAS + 1) */
     for (int d = PAS - 1; d <= PAS + 1; d++) {
-        uint64_t paire = (p << d) & (p << 2 * d);       /* XX. à gauche */
+        uint64_t paire = (p << d) & (p << 2 * d);       /* XX. (2 à gauche) */
         g |= paire & (p << 3 * d);                      /* XXX.         */
         g |= paire & (p >> d);                          /* XX.X         */
-        paire = (p >> d) & (p >> 2 * d);                /* .XX à droite */
+        paire = (p >> d) & (p >> 2 * d);                /* .XX (2 à droite) */
         g |= paire & (p << d);                          /* X.XX         */
         g |= paire & (p >> 3 * d);                      /* .XXX         */
     }
@@ -290,6 +295,11 @@ static int calculer(void)
     if (affichage && ftell(stdout) == -1L && errno == EBADF)
         erreur_fatale("sortie standard");
 #endif
+    /*
+     * Comme la version d'origine, on repart d'un fichier neuf : avec
+     * "-c > test.cod", l'affichage ne peut ainsi pas écraser les parties.
+     */
+    remove(FICHIER);
     fichier = fopen(FICHIER, "wb");
     if (fichier == NULL)
         erreur_fatale(FICHIER);
@@ -323,6 +333,27 @@ static unsigned coup_enregistre(const unsigned char *e, int i)
     return (v >> (13 - bit % 8)) & 7;
 }
 
+/*
+ * Rejoue une partie décodée (colonnes '1' à '7') : chaque coup doit être
+ * possible, et seul le dernier doit créer un alignement.
+ */
+static bool partie_possible(const char *coups, int n)
+{
+    uint64_t joueur = 0, pions = 0;
+
+    for (int i = 0; i < n; i++) {
+        const uint64_t jouables = (pions + BAS) & GRILLE;
+        const uint64_t bit = jouables & COLONNE(coups[i] - '1');
+        const bool gagne = (cases_gagnantes(joueur) & bit) != 0;
+
+        if (bit == 0 || gagne != (i == n - 1))
+            return false;
+        joueur ^= pions;                        /* à l'autre de jouer */
+        pions |= bit;
+    }
+    return n > 0;
+}
+
 /* Mode -d : affiche chaque partie sous la forme "A 4455667". */
 static int decoder(void)
 {
@@ -349,7 +380,7 @@ static int decoder(void)
             if (coup_enregistre(e, i) != 0)
                 valide = false;
         /* A joue les coups impairs : il gagne en un nombre impair de coups */
-        if (n < 7 || (e[0] >> 6) != (n % 2 ? 1 : 2))
+        if ((e[0] >> 6) != (n % 2 ? 1 : 2) || !partie_possible(coups, n))
             valide = false;
 
         if (valide) {
@@ -369,8 +400,8 @@ static int decoder(void)
     }
     fclose(f);
     if (lus != 0)
-        fprintf(stderr, "%s : %zu octets en trop en fin de fichier "
-                "(dernier enregistrement incomplet)\n", FICHIER, lus);
+        fprintf(stderr, "%s : %d octets en trop en fin de fichier "
+                "(dernier enregistrement incomplet)\n", FICHIER, (int)lus);
     if (invalides != 0)
         fprintf(stderr, "%s : %" PRIu64 " enregistrement(s) invalide(s)\n",
                 FICHIER, invalides);
