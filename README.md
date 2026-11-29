@@ -93,6 +93,8 @@ parties gagnées est multiplié par 8 environ à chaque coup supplémentaire :
 | 14   |         24 531 602 340 | 393 Go |
 | 15   |        240 931 523 218 | 3,9 To |
 | 16   |      1 460 890 416 936 | 23 To |
+| 17   |     12 961 026 441 978 | 207 To |
+| 18   |     80 125 191 313 694 | 1,3 Po |
 
 L'affichage binaire de `-c` pèse neuf fois plus que le fichier (145 caractères
 par partie) : penser à `-q`.
