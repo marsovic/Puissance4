@@ -24,16 +24,17 @@ puissance4 -c|-s|-d|-h [-n N] [-q]
 | `-c`   | calcule : écrit chaque partie gagnée dans `test.cod` et affiche l'enregistrement en binaire |
 | `-s`   | simule : compte les parties gagnées, sans rien écrire |
 | `-d`   | décode : relit `test.cod`, vérifie chaque partie et l'affiche en clair |
-| `-n N` | se limite aux parties d'au plus N coups (1 à 42) |
+| `-n N` | avec `-c` ou `-s` : seulement les parties d'au plus N coups (1 à 42) |
 | `-q`   | avec `-c` : pas d'affichage binaire, seul le fichier est écrit |
 | `-h`   | aide |
 
 `-c`, `-s` et `-d` s'excluent.
 
-**Sans `-n`, l'exploration ne se termine pas en pratique** : voir
-[Combien de parties ?](#combien-de-parties-). Il faut alors l'arrêter avec
-Ctrl-C ; `test.cod` contient dans ce cas le début de l'énumération, toujours
-en enregistrements entiers.
+**Sans `-n`, l'exploration ne se termine pas** : voir
+[Combien de parties ?](#combien-de-parties-). Le mode `-c` écrit alors
+jusqu'à plusieurs centaines de Mo par seconde et remplit le disque. On peut
+l'arrêter avec Ctrl-C : `test.cod` contient dans ce cas le début de
+l'énumération, toujours en enregistrements entiers.
 
 ### Exemples
 

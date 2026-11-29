@@ -7,10 +7,10 @@
  *
  *   -c     calcule : écrit chaque partie gagnée dans test.cod et affiche
  *          l'enregistrement en binaire sur la sortie standard
- *   -s     simule  : compte les parties gagnées, sans rien écrire
+ *   -s     simule  : compte les parties gagnées, sans toucher à test.cod
  *   -d     décode  : relit test.cod, vérifie chaque partie et l'affiche en
  *          clair, par exemple "A 4455667" (gagnant, puis colonnes jouées)
- *   -n N   n'explore que les parties d'au plus N coups (1 à 42, défaut 42)
+ *   -n N   avec -c ou -s : seulement les parties d'au plus N coups (1 à 42)
  *   -q     avec -c : pas d'affichage binaire (seul le fichier est écrit)
  *   -h     aide
  *
@@ -23,7 +23,8 @@
  *     42 x 3 bits  colonne (1 à 7) de chaque coup, dans l'ordre ; 0 = fin
  *
  * ATTENTION : sans -n, l'exploration complète est hors de portée (le nombre
- * de parties est astronomique) ; le programme tourne et écrit sans fin.
+ * de parties est astronomique). Le mode -c écrit alors jusqu'à plusieurs
+ * centaines de Mo par seconde et ne s'arrête que lorsque le disque est plein.
  *
  * Compilation : cc -O2 -o puissance4 puissance4.c        (C99 ou plus récent)
  *
@@ -63,6 +64,7 @@ enum {
 #define COLONNE(c)  (((UINT64_C(1) << LIGNES) - 1) << ((c) * PAS))
 #define BAS         (BIT(0, 0) | BIT(1, 0) | BIT(2, 0) | BIT(3, 0) | \
                      BIT(4, 0) | BIT(5, 0) | BIT(6, 0))
+/* les 42 cases : multiplier BAS par 111111b recopie 6 bits par colonne */
 #define GRILLE      (BAS * ((UINT64_C(1) << LIGNES) - 1))
 
 static int max_coups = CASES;           /* option -n */
@@ -71,7 +73,7 @@ static bool affichage = true;           /* option -q */
 /*
  * Contribution du coup numéro i (0 à 41) joué en colonne c aux deux moitiés
  * de l'enregistrement de 128 bits. Les tables évitent de recalculer les
- * décalages (et le coup à cheval sur les deux moitiés) à chaque noeud.
+ * décalages (et le coup à cheval sur les deux moitiés) à chaque nœud.
  */
 static uint64_t cle_haut[CASES][COLONNES];
 static uint64_t cle_bas[CASES][COLONNES];
@@ -137,7 +139,7 @@ static void erreur_fatale(const char *quoi)
     exit(EXIT_FAILURE);
 }
 
-/* Ecrit les parties en attente : fichier d'abord, affichage ensuite. */
+/* Écrit les parties en attente : fichier d'abord, affichage ensuite. */
 static void vider(void)
 {
     if (fwrite(tampon, TAILLE_ENREG, en_attente, fichier) != en_attente)
@@ -178,11 +180,13 @@ static void emettre(uint64_t haut, uint64_t bas)
 static void explorer(uint64_t joueur, uint64_t pions, int coup,
                      uint64_t haut, uint64_t bas)
 {
-    const uint64_t jouables = (pions + BAS) & GRILLE;   /* une par colonne */
+    /* au plus une case jouable par colonne (aucune si elle est pleine) */
+    const uint64_t jouables = (pions + BAS) & GRILLE;
     const uint64_t gagnantes = cases_gagnantes(joueur) & jouables;
     /* au dernier coup autorisé, seuls les coups gagnants comptent */
     uint64_t a_jouer = (coup + 1 < max_coups) ? jouables : gagnantes;
 
+    /* on s'arrête dès qu'il ne reste rien à essayer, souvent avant la fin */
     for (int c = 0; a_jouer != 0; c++) {
         const uint64_t bit = a_jouer & COLONNE(c);
 
@@ -207,17 +211,21 @@ static void explorer(uint64_t joueur, uint64_t pions, int coup,
  * table de hachage : une position déjà rencontrée n'est pas redéveloppée,
  * alors que le mode -c repasse par elle une fois par ordre de coups possible.
  *
- * Chaque case de la table contient deux entrées : la première garde la
- * position la plus coûteuse à recalculer (celle qui a le plus de coups devant
- * elle), la seconde la dernière position rencontrée.
+ * Chaque case de la table contient deux entrées. La position qu'on vient de
+ * calculer y est toujours rangée : en première entrée si elle a au moins
+ * autant de coups devant elle que celle qui s'y trouve (qui descend alors en
+ * seconde), sinon en seconde. La première entrée garde ainsi la position la
+ * plus coûteuse à recalculer ; une position chassée de la table sera
+ * simplement recalculée.
  */
 typedef struct {
-    uint64_t cle;       /* identifiant de la position ; 0 = entrée libre */
+    uint64_t cle;       /* identifiant de la position, et nombre de coups
+                           restants dans les bits 56 et plus ; 0 = libre */
     uint64_t total;     /* parties gagnées à partir de cette position */
 } Memo;
 
 enum { BITS_MEMO = 21 };                        /* 2^21 cases = 64 Mo */
-static Memo memo[(size_t)1 << BITS_MEMO][2];
+static Memo (*memo)[2];                         /* allouée par simuler() */
 
 /*
  * Identifiant unique d'une position : dans chaque colonne, un bit marque le
@@ -257,7 +265,13 @@ static uint64_t compter(uint64_t joueur, uint64_t pions, int coup)
     if (reste == 1)
         return total;
 
-    /* trop près de la fin, recalculer coûte moins cher que consulter */
+    /*
+     * Trop près de la fin, recalculer coûte moins cher que consulter. Sinon :
+     * `reste` (qui se déduit de la position) n'est ajouté à la clé que pour
+     * servir de priorité au remplacement ; la multiplication par 2^64 divisé
+     * par le nombre d'or mélange les bits, et ceux de poids fort donnent le
+     * numéro de case.
+     */
     if (reste > 2) {
         cle = identifiant(joueur, pions) | (uint64_t)reste << 56;
         m = memo[(cle * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - BITS_MEMO)];
@@ -296,14 +310,14 @@ static int calculer(void)
         erreur_fatale("sortie standard");
 #endif
     /*
-     * Comme la version d'origine, on repart d'un fichier neuf : avec
-     * "-c > test.cod", l'affichage ne peut ainsi pas écraser les parties.
+     * Comme la version d'origine, on supprime d'abord l'ancien fichier :
+     * avec "-c > test.cod", l'affichage ne se mélange alors pas aux parties.
      */
     remove(FICHIER);
     fichier = fopen(FICHIER, "wb");
     if (fichier == NULL)
         erreur_fatale(FICHIER);
-    /* pas de tampon stdio : vider() écrit toujours des parties entières */
+    /* pas de tampon stdio : chaque écriture porte sur des parties entières */
     setvbuf(fichier, NULL, _IONBF, 0);
 
     explorer(0, 0, 0, 0, 0);
@@ -311,17 +325,30 @@ static int calculer(void)
     vider();
     if (fclose(fichier) != 0)
         erreur_fatale(FICHIER);
+    if (fflush(stdout) != 0)            /* l'affichage, puis le bilan */
+        erreur_fatale("sortie standard");
     fprintf(stderr, "%" PRIu64 " parties dans %s\n", nb_parties, FICHIER);
     return EXIT_SUCCESS;
 }
 
 static int simuler(void)
 {
-    printf("%" PRIu64 "\n", compter(0, 0, 0));
+    const size_t cases = (size_t)1 << BITS_MEMO;
+    uint64_t total;
+
+    memo = calloc(cases, sizeof *memo);
+    if (memo == NULL) {
+        fprintf(stderr, "memoire insuffisante pour -s (%d Mo)\n",
+                (int)(cases * sizeof *memo >> 20));
+        return EXIT_FAILURE;
+    }
+    total = compter(0, 0, 0);
+    free(memo);
+    printf("%" PRIu64 "\n", total);
     return EXIT_SUCCESS;
 }
 
-/* Coup numéro i (0 à 41) d'un enregistrement : 3 bits après les 2 du gagnant. */
+/* Coup numéro i (0 à 41) d'un enregistrement : 3 bits, après le gagnant. */
 static unsigned coup_enregistre(const unsigned char *e, int i)
 {
     const int bit = 2 + 3 * i;                  /* depuis le poids fort */
@@ -368,18 +395,17 @@ static int decoder(void)
     }
     while ((lus = fread(e, 1, sizeof e, f)) == sizeof e) {
         char coups[CASES + 1];
+        unsigned v;
         int n = 0;
         bool valide = true;
 
-        while (n < CASES && coup_enregistre(e, n) != 0) {
-            coups[n] = (char)('0' + coup_enregistre(e, n));
-            n++;
-        }
+        while (n < CASES && (v = coup_enregistre(e, n)) != 0)
+            coups[n++] = (char)('0' + v);
         coups[n] = '\0';
         for (int i = n; i < CASES; i++)         /* plus rien après la fin */
             if (coup_enregistre(e, i) != 0)
                 valide = false;
-        /* A joue les coups impairs : il gagne en un nombre impair de coups */
+        /* A joue le 1er coup, le 3e, le 5e... : il gagne en un nombre impair */
         if ((e[0] >> 6) != (n % 2 ? 1 : 2) || !partie_possible(coups, n))
             valide = false;
 
@@ -399,6 +425,7 @@ static int decoder(void)
         return EXIT_FAILURE;
     }
     fclose(f);
+    fflush(stdout);                     /* la liste, puis les messages */
     if (lus != 0)
         fprintf(stderr, "%s : %d octets en trop en fin de fichier "
                 "(dernier enregistrement incomplet)\n", FICHIER, (int)lus);
@@ -411,16 +438,16 @@ static int decoder(void)
 static void usage(FILE *sortie, const char *programme)
 {
     fprintf(sortie,
-            "usage : %s -c|-s|-d|-h [-n N] [-q]\n"
-            "  -c    calcule les parties gagnantes : les enregistre dans %s\n"
-            "        et les affiche en binaire\n"
-            "  -s    compte les parties gagnantes sans rien enregistrer\n"
-            "  -d    relit %s et affiche chaque partie (gagnant puis coups)\n"
-            "  -n N  se limite aux parties d'au plus N coups (entre 1 et %d)\n"
-            "  -q    avec -c : n'affiche pas les parties en binaire\n"
-            "  -h    affiche cette aide\n"
-            "Sans -n, l'exploration ne se termine pas en pratique.\n",
-            programme, FICHIER, FICHIER, CASES);
+        "usage : %s -c|-s|-d|-h [-n N] [-q]\n"
+        "  -c    calcule les parties gagnees : les enregistre dans %s\n"
+        "        et les affiche en binaire\n"
+        "  -s    compte les parties gagnees sans rien enregistrer\n"
+        "  -d    relit %s et affiche chaque partie (gagnant puis coups)\n"
+        "  -n N  avec -c ou -s : parties d'au plus N coups (entre 1 et %d)\n"
+        "  -q    avec -c : n'affiche pas les parties en binaire\n"
+        "  -h    affiche cette aide\n"
+        "Sans -n, l'exploration ne se termine pas : -c remplit le disque.\n",
+        programme, FICHIER, FICHIER, CASES);
 }
 
 typedef enum { AUCUN, AIDE, CALCUL, SIMULATION, LECTURE } Mode;
