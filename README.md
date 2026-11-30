@@ -36,7 +36,10 @@ puissance4 -c|-s|-d|-h [-n N] [-q] [-z]
 [Combien de parties ?](#combien-de-parties-). Le mode `-c` écrit alors
 jusqu'à plusieurs centaines de Mo par seconde et remplit le disque. On peut
 l'arrêter avec Ctrl-C : `test.cod` contient dans ce cas le début de
-l'énumération, toujours en enregistrements entiers.
+l'énumération, toujours en enregistrements entiers. Avec `-z`, le fichier
+grossit bien moins vite (de l'ordre du Mo par seconde), mais sans fin non
+plus ; interrompu, il reste lisible : `-d` affiche le début de la liste, puis
+signale un fichier incomplet.
 
 ### Exemples
 
@@ -85,7 +88,8 @@ un code d'échec.
 ## Format compact (`-z`)
 
 Avec `-c -z`, `test.cod` contient exactement les mêmes parties, dans le même
-ordre, mais prend de 500 à 40 000 fois moins de place selon N (voir le
+ordre, mais prend de 100 à 40 000 fois moins de place selon N (une centaine
+de fois pour 8 coups, 40 000 fois pour 16 : voir le
 [tableau](#combien-de-parties-) plus bas). `-d` reconnaît le
 format tout seul et affiche la même liste qu'avec le format d'origine.
 
@@ -99,7 +103,7 @@ Deux constats rendent cela possible :
 
 Le fichier décrit donc le parcours de l'arbre plutôt que les parties une à
 une, et n'écrit qu'une fois chaque ensemble de suites. Après la ligne d'en-tête
-`#P4z1 NN` (NN = nombre maximal de coups), c'est une série de quartets
+`#P4z1 NN` (NN = nombre maximal de coups d'une partie), c'est une série de quartets
 (demi-octets, celui de poids fort d'abord) :
 
 | Quartet | Signification |
@@ -107,7 +111,7 @@ une, et n'écrit qu'une fois chaque ensemble de suites. Après la ligne d'en-tê
 | 1 à 7   | descendre : jouer dans cette colonne ; viennent ensuite les suites de la position obtenue |
 | 9 à 15  | coup gagnant dans la colonne (valeur − 8) : une partie |
 | 0       | fin des suites de la position courante : on remonte d'un coup |
-| 8       | renvoi, juste après une descente : les suites de la position sont celles qui commencent *d* quartets avant ce 8 ; *d* suit en base 8, poids faible d'abord, le bit 8 de chaque quartet annonçant qu'un autre suit. On remonte aussitôt, sans 0 |
+| 8       | renvoi, juste après une descente : les suites de la position sont celles qui commencent *d* quartets avant ce 8 ; *d* suit en base 8, poids faible d'abord, le bit de poids fort de chaque quartet (valeur 8) annonçant qu'un autre chiffre suit. On remonte aussitôt, sans 0 |
 
 Exemple, le début du fichier pour `-n 7` : les quartets `1 1 2 1 3 1 C`
 descendent par les colonnes 1, 1, 2, 1, 3, 1 puis gagnent en colonne 4

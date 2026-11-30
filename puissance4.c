@@ -319,29 +319,32 @@ static uint64_t compter(uint64_t joueur, uint64_t pions, int coup)
  *      0        fin des suites de la position courante : on remonte
  *      8        renvoi, juste après une descente : les suites de la position
  *               sont celles qui commencent d quartets avant ce 8 ; d suit en
- *               base 8, poids faible d'abord, le bit 8 de chaque quartet
- *               annonçant qu'un autre suit. On remonte aussitôt, sans 0.
+ *               base 8, poids faible d'abord, le bit de poids fort de chaque
+ *               quartet (valeur 8) annonçant qu'un autre chiffre suit. On
+ *               remonte aussitôt, sans 0.
  * Relire, c'est suivre ces instructions : aucune règle du jeu n'est
  * nécessaire. Le fichier commence par la ligne "#P4z1 NN" (NN = nombre
- * maximal de coups). Après le 0 qui clôt la position de départ (et un quartet
- * nul s'il en faut un pour finir l'octet) viennent le nombre de parties puis
- * une somme de contrôle de tout ce qui précède, sur 8 octets chacun, poids
- * fort en tête. Un fichier sans cette fin est incomplet.
+ * maximal de coups d'une partie). Après le 0 qui clôt la position de départ
+ * (et un quartet nul s'il en faut un pour finir l'octet) viennent le nombre
+ * de parties puis une somme de contrôle de tout ce qui précède, sur 8 octets
+ * chacun, poids fort en tête. Un fichier sans cette fin est incomplet.
  */
 #define ENTETE "#P4z1 "
 enum {
     TAILLE_ENTETE = 9,                  /* "#P4z1 NN\n" */
     TAILLE_FIN = 16,                    /* nombre de parties + somme */
-    HORIZON = 12,                       /* voir ecrire() */
+    HORIZON = 12,                       /* voir ecrire() ; 10 au moins */
     BITS_POSITIONS = 20,                /* 2^20 cases de 2 x 32 octets */
     BITS_SUITES = 22                    /* 2^22 entrées de 32 octets */
 };
 
 /*
- * Signature d'un ensemble de suites : 128 bits calculés à partir des coups
- * gagnants et des signatures des positions filles. Deux positions de même
- * signature ont les mêmes suites (un hasard contraire a une chance sur 2^128
- * par paire) ; {0, 0} signifie "aucune partie gagnée".
+ * Signature d'un ensemble de suites : deux hachages de 64 bits indépendants,
+ * calculés à partir des coups gagnants et des signatures des positions
+ * filles. Deux positions de même signature sont tenues pour avoir les mêmes
+ * suites : une rencontre fortuite est de l'ordre d'une chance sur 2^128 par
+ * paire, et une comparaison exacte n'en a trouvé aucune jusqu'à 16 coups.
+ * {0, 0} signifie "aucune partie gagnée".
  */
 typedef struct {
     uint64_t a, b;
@@ -385,13 +388,14 @@ static Signature melanger(Signature s, int c, Signature fille)
 
 static Signature sceller(Signature s)
 {
-    const Signature finale = {brasser2(s.a), brasser1(s.b)};
-
-    return finale;
+    s.a = brasser2(s.a);
+    s.b = brasser1(s.b);
+    return s;
 }
 
 typedef struct {
-    uint64_t cle;       /* position et coups restants, comme dans Memo */
+    uint64_t cle;       /* position et coups restants ; sans la symétrie
+                           de Memo : le miroir n'a pas les mêmes suites */
     uint64_t total;     /* parties gagnées à partir de cette position */
     Signature suites;   /* signature de ces parties */
 } Position;
@@ -402,10 +406,11 @@ typedef struct {
     uint64_t longueur;  /* ...sur tant de quartets (0 = entrée libre) */
 } Suites;
 
-/* les deux tables sont allouées par ecrire_compact() */
+/* les deux tables sont allouées par allouer_tables() */
 static Position (*positions)[2];
 static Suites *deja_ecrites;
 static uint64_t nb_quartets;            /* quartets écrits jusqu'ici */
+static uint64_t nb_vides;               /* descentes écrites pour rien */
 static uint64_t somme = UINT64_C(0xCBF29CE484222325);   /* FNV-1a, 64 bits */
 
 static uint64_t cle_position(uint64_t joueur, uint64_t pions, int reste)
@@ -430,6 +435,8 @@ static void retenir(uint64_t cle, uint64_t total, Signature suites)
 {
     Position *m = case_de(cle);
 
+    if (m[0].cle == cle || m[1].cle == cle)
+        return;                                 /* déjà rangée */
     if ((cle >> 56) >= (m[0].cle >> 56))        /* même règle que compter() */
         m[1] = m[0];
     else
@@ -484,6 +491,12 @@ static uint64_t signer(uint64_t joueur, uint64_t pions, int coup,
     return total;
 }
 
+static Suites *case_suites(Signature suites)
+{
+    return &deja_ecrites[(suites.a * UINT64_C(0x9E3779B97F4A7C15))
+                         >> (64 - BITS_SUITES)];
+}
+
 /* Écrit des octets dans le fichier compact et les ajoute à la somme. */
 static void ecrire_octets(const unsigned char *octets, size_t n)
 {
@@ -493,6 +506,7 @@ static void ecrire_octets(const unsigned char *octets, size_t n)
         erreur_fatale(FICHIER);
 }
 
+/* Ajoute un quartet au fichier (on réutilise le tampon du format d'origine). */
 static void quartet(unsigned q)
 {
     const size_t i = (size_t)(nb_quartets / 2 % sizeof tampon);
@@ -512,8 +526,7 @@ static void quartet(unsigned q)
  */
 static bool renvoyer(Signature suites)
 {
-    const Suites *e = &deja_ecrites[(suites.a * UINT64_C(0x9E3779B97F4A7C15))
-                                    >> (64 - BITS_SUITES)];
+    const Suites *e = case_suites(suites);
     uint64_t d = nb_quartets - e->debut;
     uint64_t cout = 1;
 
@@ -537,7 +550,10 @@ static bool renvoyer(Signature suites)
  * elle mène à des parties (sinon on la saute) et si ses suites sont déjà
  * dans le fichier (on y renvoie). Au-dessus de HORIZON coups restants, ce
  * calcul préalable serait trop long : on se contente de ce que la table des
- * positions connaît déjà, et l'écriture commence ainsi tout de suite.
+ * positions connaît déjà, et l'écriture commence ainsi tout de suite. Il
+ * arrive alors qu'on descende pour rien, vers une position sans suite : les
+ * suites qui contiennent une telle descente ne sont pas proposées aux
+ * renvois, car elle peut être impossible à rejouer depuis une autre position.
  */
 static uint64_t ecrire(uint64_t joueur, uint64_t pions, int coup,
                        Signature *suites)
@@ -546,6 +562,7 @@ static uint64_t ecrire(uint64_t joueur, uint64_t pions, int coup,
     const uint64_t gagnantes = cases_gagnantes(joueur) & jouables;
     const int reste = max_coups - coup;
     const uint64_t debut = nb_quartets;
+    const uint64_t vides = nb_vides;
     uint64_t a_jouer = (reste > 1) ? jouables : gagnantes;
     uint64_t total = 0;
     Signature s = DEPART;
@@ -579,6 +596,8 @@ static uint64_t ecrire(uint64_t joueur, uint64_t pions, int coup,
             quartet((unsigned)c + 1);
             if (!connue || !renvoyer(fille))
                 n = ecrire(autre, apres, coup + 1, &fille);
+            if (n == 0)
+                nb_vides++;             /* descente écrite pour rien */
         }
         if (n != 0) {
             s = melanger(s, c, fille);
@@ -590,14 +609,16 @@ static uint64_t ecrire(uint64_t joueur, uint64_t pions, int coup,
     if (total == 0) {
         s = AUCUNE;
     } else {
-        Suites *e;
-
         s = sceller(s);
-        e = &deja_ecrites[(s.a * UINT64_C(0x9E3779B97F4A7C15))
-                          >> (64 - BITS_SUITES)];
-        e->suites = s;
-        e->debut = debut;
-        e->longueur = nb_quartets - debut;
+        /* à proposer aux renvois, sauf si elles sont plus courtes qu'un
+           renvoi (2 quartets) ou contiennent une descente pour rien */
+        if (nb_quartets - debut > 2 && nb_vides == vides) {
+            Suites *e = case_suites(s);
+
+            e->suites = s;
+            e->debut = debut;
+            e->longueur = nb_quartets - debut;
+        }
     }
     if (reste > 2)
         retenir(cle_position(joueur, pions, reste), total, s);
@@ -605,13 +626,8 @@ static uint64_t ecrire(uint64_t joueur, uint64_t pions, int coup,
     return total;
 }
 
-/* Écrit tout le fichier compact ; renvoie le nombre de parties. */
-static uint64_t ecrire_compact(void)
+static void allouer_tables(void)
 {
-    unsigned char octets[TAILLE_FIN];
-    Signature s;
-    uint64_t total;
-
     positions = calloc((size_t)1 << BITS_POSITIONS, sizeof *positions);
     deja_ecrites = calloc((size_t)1 << BITS_SUITES, sizeof *deja_ecrites);
     if (positions == NULL || deja_ecrites == NULL) {
@@ -621,6 +637,15 @@ static uint64_t ecrire_compact(void)
                       >> 20));
         exit(EXIT_FAILURE);
     }
+}
+
+/* Écrit tout le fichier compact ; renvoie le nombre de parties. */
+static uint64_t ecrire_compact(void)
+{
+    unsigned char octets[TAILLE_FIN];
+    Signature s;
+    uint64_t total;
+
     sprintf((char *)octets, ENTETE "%02d\n", max_coups);
     ecrire_octets(octets, TAILLE_ENTETE);
 
@@ -651,6 +676,8 @@ static int calculer(void)
     if (affichage && ftell(stdout) == -1L && errno == EBADF)
         erreur_fatale("sortie standard");
 #endif
+    if (compact)
+        allouer_tables();               /* avant de toucher au fichier */
     /*
      * Comme la version d'origine, on supprime d'abord l'ancien fichier :
      * avec "-c > test.cod", l'affichage ne se mélange alors pas aux parties.
@@ -672,11 +699,12 @@ static int calculer(void)
         erreur_fatale(FICHIER);
     if (fflush(stdout) != 0)            /* l'affichage, puis le bilan */
         erreur_fatale("sortie standard");
-    fprintf(stderr, "%" PRIu64 " parties dans %s", nb_parties, FICHIER);
     if (compact)
-        fprintf(stderr, " (format compact, %" PRIu64 " octets)",
+        fprintf(stderr, "%" PRIu64 " parties dans %s (format compact, %"
+                PRIu64 " octets)\n", nb_parties, FICHIER,
                 TAILLE_ENTETE + nb_quartets / 2 + TAILLE_FIN);
-    fprintf(stderr, "\n");
+    else
+        fprintf(stderr, "%" PRIu64 " parties dans %s\n", nb_parties, FICHIER);
     return EXIT_SUCCESS;
 }
 
@@ -755,7 +783,8 @@ static void altere(void)
  * renvoie le numéro du quartet qui les suit. `prof` est le nombre de coups
  * déjà joués (ils sont dans `ligne`). La position (`joueur`, `pions`) ne sert
  * qu'à vérifier le fichier : chaque coup doit être possible, et gagnant si
- * et seulement si le fichier le dit.
+ * et seulement si le fichier le dit ; aucune partie ne dépasse le nombre de
+ * coups annoncé par l'en-tête (rangé dans max_coups).
  */
 static uint64_t developper(uint64_t pos, uint64_t limite, int prof,
                            uint64_t joueur, uint64_t pions)
@@ -805,7 +834,7 @@ static uint64_t developper(uint64_t pos, uint64_t limite, int prof,
             const uint64_t bit = jouables & COLONNE((int)(q & 7) - 1);
 
             /* colonnes croissantes, coup possible, gagnant comme annoncé */
-            if ((q & 7) <= derniere || bit == 0 ||
+            if ((q & 7) <= derniere || bit == 0 || prof >= max_coups ||
                 ((bit & gagnantes) != 0) != (q > 8))
                 altere();
             derniere = q & 7;
@@ -864,7 +893,17 @@ static int decoder_compact(FILE *f, const unsigned char *deja, size_t n)
         return EXIT_FAILURE;
     }
     fclose(f);
-    if (n < TAILLE_ENTETE || octets[TAILLE_ENTETE - 1] != '\n')
+    if (n < TAILLE_ENTETE) {
+        fprintf(stderr, "%s : fichier incomplet (calcul interrompu ?), "
+                "0 parties lues\n", FICHIER);
+        free(octets);
+        return EXIT_FAILURE;
+    }
+    /* "#P4z1 NN\n" : NN borne la longueur des parties */
+    max_coups = 10 * (octets[6] - '0') + (octets[7] - '0');
+    if (octets[6] < '0' || octets[6] > '9' || octets[7] < '0' ||
+        octets[7] > '9' || max_coups < 1 || max_coups > CASES ||
+        octets[TAILLE_ENTETE - 1] != '\n')
         altere();
 
     /* la fin du fichier est-elle là, et la somme de contrôle juste ? */
@@ -882,6 +921,7 @@ static int decoder_compact(FILE *f, const unsigned char *deja, size_t n)
     nb_flux = 2 * (uint64_t)(n - TAILLE_ENTETE - (intact ? TAILLE_FIN : 0));
     pos = developper(0, nb_flux, 0, 0, 0);
     fflush(stdout);                     /* la liste, puis les messages */
+    free(octets);
 
     if (!intact) {
         /* le parcours est-il allé au bout, avec une fin de fichier fausse ? */
@@ -895,7 +935,6 @@ static int decoder_compact(FILE *f, const unsigned char *deja, size_t n)
     }
     if (!suites_closes || (pos + 1) / 2 != nb_flux / 2 || nb_lues != total)
         altere();
-    free(octets);
     return EXIT_SUCCESS;
 }
 
@@ -912,8 +951,15 @@ static int decoder(void)
         return EXIT_FAILURE;
     }
     lus = fread(e, 1, sizeof e, f);
-    if (lus >= strlen(ENTETE) && memcmp(e, ENTETE, strlen(ENTETE)) == 0)
+    if (lus >= 4 && memcmp(e, ENTETE, 4) == 0) {        /* "#P4z" : compact */
+        if (lus >= strlen(ENTETE) && memcmp(e, ENTETE, strlen(ENTETE)) != 0) {
+            fprintf(stderr, "%s : version du format compact inconnue\n",
+                    FICHIER);
+            fclose(f);
+            return EXIT_FAILURE;
+        }
         return decoder_compact(f, e, lus);
+    }
     for (; lus == sizeof e; lus = fread(e, 1, sizeof e, f)) {
         char coups[CASES + 1];
         unsigned v;
