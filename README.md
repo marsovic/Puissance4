@@ -51,9 +51,9 @@ $ ./puissance4 -c -q -n 10       # les écrire dans test.cod (86 Mo)
 5405402 parties dans test.cod
 
 $ ./puissance4 -d | head -n 3    # les relire : gagnant, puis colonnes jouées
-A 1121314
-A 1121324
-A 1121334
+A 111121314
+A 111121324
+A 111121334
 
 $ ./puissance4 -c -z -n 10       # les mêmes parties, au format compact
 5405402 parties dans test.cod (format compact, 154365 octets)
@@ -102,9 +102,9 @@ Deux constats rendent cela possible :
   gagnées.
 
 Le fichier décrit donc le parcours de l'arbre plutôt que les parties une à
-une, et n'écrit qu'une fois chaque ensemble de suites. Après la ligne d'en-tête
-`#P4z1 NN` (NN = nombre maximal de coups d'une partie), c'est une série de quartets
-(demi-octets, celui de poids fort d'abord) :
+une, et n'écrit qu'une fois chaque ensemble de suites. Après la ligne
+d'en-tête `#P4z1 NN` (NN = nombre maximal de coups d'une partie), c'est une
+série de quartets (demi-octets, celui de poids fort d'abord) :
 
 | Quartet | Signification |
 |---------|---------------|

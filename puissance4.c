@@ -71,7 +71,8 @@ enum {
 /* les 42 cases : multiplier BAS par 111111b recopie 6 bits par colonne */
 #define GRILLE      (BAS * ((UINT64_C(1) << LIGNES) - 1))
 
-static int max_coups = CASES;           /* option -n */
+/* option -n ; à la relecture d'un fichier compact, le NN de son en-tête */
+static int max_coups = CASES;
 static bool affichage = true;           /* option -q */
 static bool compact = false;            /* option -z */
 
@@ -333,7 +334,7 @@ static uint64_t compter(uint64_t joueur, uint64_t pions, int coup)
 enum {
     TAILLE_ENTETE = 9,                  /* "#P4z1 NN\n" */
     TAILLE_FIN = 16,                    /* nombre de parties + somme */
-    HORIZON = 12,                       /* voir ecrire() ; 10 au moins */
+    HORIZON = 12,                       /* voir ecrire() */
     BITS_POSITIONS = 20,                /* 2^20 cases de 2 x 32 octets */
     BITS_SUITES = 22                    /* 2^22 entrées de 32 octets */
 };
@@ -554,6 +555,8 @@ static bool renvoyer(Signature suites)
  * arrive alors qu'on descende pour rien, vers une position sans suite : les
  * suites qui contiennent une telle descente ne sont pas proposées aux
  * renvois, car elle peut être impossible à rejouer depuis une autre position.
+ * Un horizon plus bas donnerait un fichier tout aussi juste, mais plus gros
+ * (aucune perte mesurée à partir de 10, le double à 3).
  */
 static uint64_t ecrire(uint64_t joueur, uint64_t pions, int coup,
                        Signature *suites)
@@ -610,8 +613,8 @@ static uint64_t ecrire(uint64_t joueur, uint64_t pions, int coup,
         s = AUCUNE;
     } else {
         s = sceller(s);
-        /* à proposer aux renvois, sauf si elles sont plus courtes qu'un
-           renvoi (2 quartets) ou contiennent une descente pour rien */
+        /* à proposer aux renvois, sauf si un renvoi (2 quartets au moins)
+           ne serait pas plus court, ou s'il y a une descente pour rien */
         if (nb_quartets - debut > 2 && nb_vides == vides) {
             Suites *e = case_suites(s);
 
@@ -833,8 +836,10 @@ static uint64_t developper(uint64_t pos, uint64_t limite, int prof,
         } else {                                /* un coup, gagnant ou non */
             const uint64_t bit = jouables & COLONNE((int)(q & 7) - 1);
 
-            /* colonnes croissantes, coup possible, gagnant comme annoncé */
-            if ((q & 7) <= derniere || bit == 0 || prof >= max_coups ||
+            /* colonnes croissantes, coup possible, gagnant comme annoncé,
+               et encore un coup permis après une descente */
+            if ((q & 7) <= derniere || bit == 0 ||
+                prof + (q < 8) >= max_coups ||
                 ((bit & gagnantes) != 0) != (q > 8))
                 altere();
             derniere = q & 7;
@@ -890,6 +895,7 @@ static int decoder_compact(FILE *f, const unsigned char *deja, size_t n)
     if (ferror(f)) {
         perror(FICHIER);
         fclose(f);
+        free(octets);
         return EXIT_FAILURE;
     }
     fclose(f);
